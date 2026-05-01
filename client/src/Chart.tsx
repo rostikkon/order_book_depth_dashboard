@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createChart, IChartApi, ISeriesApi, CrosshairMode, ColorType, UTCTimestamp, IPriceLine } from 'lightweight-charts';
-import { AggregatedBook, Candle, Segment, SelectedLevel, ThemeMode, THEMES } from './types';
+import { AggregatedBook, Candle, Segment, ThemeMode, THEMES } from './types';
 
 interface ChartProps {
     candles: Candle[];
@@ -14,13 +14,28 @@ interface ChartProps {
     themeMode: ThemeMode;
 }
 
+interface HoveredLiquidity {
+    key: string;
+    x: number;
+    y: number;
+    price: number;
+    volume: number;
+    notionalUsd: number;
+    strength: number;
+    type: 'bid' | 'ask';
+    consumed?: boolean;
+}
+
 export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, bucketSize, rangeUsd, minNotional, selectedPrice, onPriceSelect, themeMode }) => {
     const chartContainerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
     const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
     const priceLineRef = useRef<IPriceLine | null>(null);
-    const segmentsRef = useRef<Map<string, Segment>>(new Map()); // Key: "${type}_${bucketIndex}"
+    const segmentsRef = useRef<Map<string, Segment>>(new Map());
+    const activeSegmentKeysRef = useRef<Map<string, string>>(new Map());
+    const segmentGenerationsRef = useRef<Map<string, number>>(new Map());
+    const nextSegmentStartTimesRef = useRef<Map<string, number>>(new Map());
     
     // Debug Stats Ref
     const statsRef = useRef({
@@ -32,6 +47,10 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
     const priceScaleWidthRef = useRef<number>(70); // Default fallback
     const filterRef = useRef({ minNotional });
     const isDestroyedRef = useRef(false);
+    const hoveredLiquidityRef = useRef<HoveredLiquidity | null>(null);
+    const lastCrossCheckRef = useRef<string | null>(null);
+    const latestCandleTimeRef = useRef<number | null>(null);
+    const [hoveredLiquidity, setHoveredLiquidity] = useState<HoveredLiquidity | null>(null);
 
     // Update filter ref
     useEffect(() => {
@@ -69,6 +88,11 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
     // Reset overlay when Server config changes (Bucket/Range)
     useEffect(() => {
         segmentsRef.current.clear();
+        activeSegmentKeysRef.current.clear();
+        segmentGenerationsRef.current.clear();
+        nextSegmentStartTimesRef.current.clear();
+        hoveredLiquidityRef.current = null;
+        setHoveredLiquidity(null);
     }, [bucketSize, rangeUsd]);
 
     // Initialize Chart
@@ -150,7 +174,7 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             let minDistance = Infinity;
 
             segmentsRef.current.forEach((segment) => {
-                if (!segment.isVisible) return;
+                if (!segment.isVisible || segment.consumed) return;
                 const distance = Math.abs(segment.price - clickedPrice);
                 if (distance < minDistance) {
                     minDistance = distance;
@@ -323,6 +347,12 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             }));
             
             candleSeriesRef.current.setData(data);
+
+            const lastCandle = unique[unique.length - 1];
+            if (lastCandle) {
+                latestCandleTimeRef.current = lastCandle.time;
+                stopCrossedLiquidityLines(lastCandle);
+            }
         }
     }, [candles]);
 
@@ -338,12 +368,17 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
         let updatedCount = 0;
 
         // Processor function
-        const processLevel = (level: { price: number; strength: number; notionalUsd: number }, type: 'bid' | 'ask') => {
+        const processLevel = (level: { price: number; volume: number; strength: number; notionalUsd: number }, type: 'bid' | 'ask') => {
             // Stable Key: bucketIndex
             const bucketIndex = Math.round(level.price / bucketSize);
-            const key = `${type}_${bucketIndex}`;
+            const baseKey = `${type}_${bucketIndex}`;
+            const activeKey = activeSegmentKeysRef.current.get(baseKey);
 
-            let segment = segmentsRef.current.get(key);
+            let segment = activeKey ? segmentsRef.current.get(activeKey) : undefined;
+            if (segment?.consumed) {
+                segment = undefined;
+                activeSegmentKeysRef.current.delete(baseKey);
+            }
 
             // STRICT filtering: only show if notionalUsd >= minNotional
             const isVisible = level.notionalUsd >= minNotional;
@@ -351,14 +386,19 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             if (segment) {
                 segment.lastUpdate = now;
                 segment.price = level.price; 
+                segment.volume = level.volume;
                 segment.strength = level.strength;
                 segment.notionalUsd = level.notionalUsd;
                 segment.isVisible = isVisible;
             } else if (isVisible) {
                 // Only create new segment if it is currently visible
+                const generation = segmentGenerationsRef.current.get(baseKey) ?? 0;
+                const key = `${baseKey}_${generation}`;
+                const nextStartTime = nextSegmentStartTimesRef.current.get(baseKey);
                 segment = {
                     price: level.price,
-                    startTime: now,
+                    volume: level.volume,
+                    startTime: nextStartTime ?? (generation === 0 ? 0 : now),
                     lastUpdate: now,
                     type,
                     strength: level.strength,
@@ -367,6 +407,8 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
                     isVisible
                 };
                 segmentsRef.current.set(key, segment);
+                activeSegmentKeysRef.current.set(baseKey, key);
+                nextSegmentStartTimesRef.current.delete(baseKey);
             }
             updatedCount++;
         };
@@ -433,23 +475,10 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             }
         }
 
-        // Logging (Throttled)
+        // Reset debug counters periodically without writing to the console.
         statsRef.current.updates++;
         if (now - statsRef.current.lastLog >= 1) {
             statsRef.current.lastLog = now;
-            
-            let visibleCount = 0;
-            let totalNotional = 0;
-            segmentsRef.current.forEach(s => {
-                if (s.isVisible) {
-                    visibleCount++;
-                    totalNotional += s.notionalUsd;
-                }
-            });
-
-            console.log(`[Chart] Segments: ${segmentsRef.current.size} (Vis: ${visibleCount}), Upd: ${updatedCount}, DelTTL: ${statsRef.current.deletedByTTL}, DelMax: ${statsRef.current.deletedByMax}, Filter: ($>=${(minNotional/1000).toFixed(0)}k)`);
-            
-            // Reset counters
             statsRef.current.deletedByTTL = 0;
             statsRef.current.deletedByMax = 0;
             statsRef.current.updates = 0;
@@ -457,18 +486,133 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
 
     }, [depth]);
 
-    // Helper for gradient color (Minimalist Purple)
-    const getSegmentColor = (strength: number): string => {
+    // Helper for side-aware gradient color
+    const getSegmentColor = (strength: number, type: 'bid' | 'ask'): string => {
         // Clamp strength 0..1
         const s = Math.max(0, Math.min(1, strength));
-        // Base Purple: Hue 270
+        // Bids are buy limit orders, asks are sell limit orders.
+        const hue = type === 'bid' ? 168 : 354;
         // Saturation: 70% -> 100%
         // Lightness: 40% -> 65%
         // Alpha: 0.15 .. 0.8
         const sat = 70 + (s * 30);
         const light = 40 + (s * 25);
         const alpha = 0.15 + (s * 0.65);
-        return `hsla(270, ${sat}%, ${light}%, ${alpha})`;
+        return `hsla(${hue}, ${sat}%, ${light}%, ${alpha})`;
+    };
+
+    const formatLiquidity = (value: number): string => {
+        if (value >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`;
+        if (value >= 1_000_000) return `$${(value / 1_000_000).toFixed(2)}M`;
+        if (value >= 1_000) return `$${(value / 1_000).toFixed(1)}K`;
+        return `$${value.toFixed(0)}`;
+    };
+
+    const setHoveredLevel = (next: HoveredLiquidity | null) => {
+        hoveredLiquidityRef.current = next;
+        setHoveredLiquidity(prev => {
+            if (!prev && !next) return prev;
+            if (prev && next && prev.key === next.key && Math.abs(prev.x - next.x) < 1 && Math.abs(prev.y - next.y) < 1) {
+                return prev;
+            }
+            return next;
+        });
+    };
+
+    const stopCrossedLiquidityLines = (candle: Candle) => {
+        const checkKey = `${candle.time}_${candle.high}_${candle.low}`;
+        if (lastCrossCheckRef.current === null) {
+            lastCrossCheckRef.current = checkKey;
+            return;
+        }
+        if (lastCrossCheckRef.current === checkKey) return;
+        lastCrossCheckRef.current = checkKey;
+
+        segmentsRef.current.forEach((segment, key) => {
+            if (segment.consumed || !segment.isVisible) return;
+            if (segment.price < candle.low || segment.price > candle.high) return;
+
+            const baseKey = `${segment.type}_${segment.bucketIndex}`;
+            segment.consumed = true;
+            segment.endTime = candle.time;
+            segment.lastUpdate = Math.floor(Date.now() / 1000);
+
+            if (activeSegmentKeysRef.current.get(baseKey) === key) {
+                activeSegmentKeysRef.current.delete(baseKey);
+            }
+
+            const nextGeneration = (segmentGenerationsRef.current.get(baseKey) ?? 0) + 1;
+            segmentGenerationsRef.current.set(baseKey, nextGeneration);
+            nextSegmentStartTimesRef.current.set(baseKey, candle.time);
+
+            if (hoveredLiquidityRef.current?.key === key) {
+                setHoveredLevel(null);
+            }
+        });
+    };
+
+    const handleMouseMove = (event: React.MouseEvent<HTMLDivElement>) => {
+        const container = chartContainerRef.current;
+        const chart = chartRef.current;
+        const series = candleSeriesRef.current;
+        if (!container || !chart || !series) return;
+
+        const rect = container.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const priceScaleWidth = priceScaleWidthRef.current || 70;
+        const plotWidth = rect.width - priceScaleWidth;
+        const plotHeight = rect.height - chart.timeScale().height();
+
+        if (x < 0 || y < 0 || x > plotWidth || y > plotHeight) {
+            setHoveredLevel(null);
+            return;
+        }
+
+        let closest: HoveredLiquidity | null = null;
+        let minDistance = Infinity;
+
+        segmentsRef.current.forEach((segment, key) => {
+            if (!segment.isVisible) return;
+
+            const segmentY = series.priceToCoordinate(segment.price);
+            if (segmentY === null) return;
+
+            const startXRaw = segment.startTime > 0
+                ? chart.timeScale().timeToCoordinate(segment.startTime as UTCTimestamp)
+                : null;
+            const endXRaw = segment.endTime
+                ? chart.timeScale().timeToCoordinate(segment.endTime as UTCTimestamp)
+                : null;
+            const lineX1 = Math.max(0, startXRaw ?? 0);
+            const lineX2 = Math.min(plotWidth, endXRaw ?? plotWidth);
+            if (x < lineX1 || x > lineX2) return;
+
+            const distance = Math.abs(segmentY - y);
+            const hitRadius = Math.max(7, 3 + segment.strength * 3);
+
+            if (distance <= hitRadius && distance < minDistance) {
+                closest = {
+                    key,
+                    x,
+                    y: segmentY,
+                    price: segment.price,
+                    volume: segment.volume,
+                    notionalUsd: segment.notionalUsd,
+                    strength: segment.strength,
+                    type: segment.type,
+                    consumed: segment.consumed
+                };
+                minDistance = distance;
+            }
+        });
+
+        if (!closest) {
+            setHoveredLevel(null);
+            return;
+        }
+
+        setHoveredLevel(closest);
     };
 
     // Draw Overlay
@@ -515,7 +659,7 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
         const { minNotional } = filterRef.current;
 
         // Iterate all segments
-        segmentsRef.current.forEach(segment => {
+        segmentsRef.current.forEach((segment, key) => {
             // Filter: show if passes MinNotional
             // We now use the persistent 'isVisible' state (with hysteresis)
             // But we also check raw eligibility if we want to force-hide in some cases? 
@@ -558,27 +702,62 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             // Filter out of vertical bounds (optional optimization)
             if (y < 0 || y > logicalHeight) return;
 
+            const latestCandleX = latestCandleTimeRef.current
+                ? timeScale.timeToCoordinate(latestCandleTimeRef.current as UTCTimestamp)
+                : null;
+            const startXRaw = segment.startTime > 0
+                ? timeScale.timeToCoordinate(segment.startTime as UTCTimestamp)
+                : null;
+            const endXRaw = segment.endTime
+                ? timeScale.timeToCoordinate(segment.endTime as UTCTimestamp)
+                : null;
+            const activeLineStart = latestCandleX !== null ? Math.min(DRAW_X2, latestCandleX + 8) : DRAW_X1;
+            const lineX1 = Math.max(DRAW_X1, startXRaw ?? (segment.consumed ? DRAW_X1 : activeLineStart));
+            const lineX2 = Math.min(DRAW_X2, endXRaw ?? DRAW_X2);
+
+            if (lineX2 <= DRAW_X1 || lineX1 >= DRAW_X2 || lineX2 - lineX1 < 2) return;
+
             // Draw solid line
             ctx.beginPath();
-            ctx.moveTo(DRAW_X1, y);
-            ctx.lineTo(DRAW_X2, y);
+            ctx.moveTo(lineX1, y);
+            ctx.lineTo(lineX2, y);
             
             const isSelected = selectedPrice !== null && Math.abs(segment.price - selectedPrice) < 0.1;
+            const isHovered = hoveredLiquidityRef.current?.key === key;
             
             // Thicker lines for visibility: 1.0 .. 3.5 for normal, 5.0 for selected
-            ctx.lineWidth = isSelected ? 5 : 1.0 + (segment.strength * 2.5); 
+            ctx.lineWidth = isSelected ? 5 : isHovered ? 4 : 1.0 + (segment.strength * 2.5); 
             
-            if (isSelected) {
+            if (isSelected || isHovered) {
                 // Glow effect for selected level (Bright saturated purple)
-                ctx.shadowBlur = 15;
-                ctx.shadowColor = `hsla(270, 100%, 70%, 1)`;
-                ctx.strokeStyle = `hsla(270, 100%, 75%, 1)`; // Brighter stroke
+                ctx.shadowBlur = isSelected ? 15 : 10;
+                const highlightHue = segment.type === 'bid' ? 168 : 354;
+                ctx.shadowColor = `hsla(${highlightHue}, 100%, 70%, 1)`;
+                ctx.strokeStyle = isSelected ? `hsla(${highlightHue}, 100%, 72%, 1)` : `hsla(${highlightHue}, 95%, 65%, 0.95)`;
             } else {
-                ctx.strokeStyle = getSegmentColor(segment.strength);
+                ctx.strokeStyle = getSegmentColor(segment.strength, segment.type);
             }
 
-            ctx.setLineDash([]); 
+            if (segment.consumed && !isSelected && !isHovered) {
+                ctx.strokeStyle = segment.type === 'bid'
+                    ? 'rgba(38, 166, 154, 0.28)'
+                    : 'rgba(239, 83, 80, 0.28)';
+            }
+
+            ctx.setLineDash(segment.consumed ? [6, 5] : []); 
             ctx.stroke();
+
+            if (segment.consumed && endXRaw !== null) {
+                ctx.save();
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = segment.type === 'bid'
+                    ? 'rgba(38, 166, 154, 0.82)'
+                    : 'rgba(239, 83, 80, 0.82)';
+                ctx.beginPath();
+                ctx.arc(Math.min(DRAW_X2, Math.max(DRAW_X1, endXRaw)), y, 4, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
 
             // Optional: Very thin white center for selected level to add "crispness"
             if (isSelected) {
@@ -591,9 +770,10 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
             }
             
             // Reset shadow
-            if (isSelected) {
+            if (isSelected || isHovered) {
                 ctx.shadowBlur = 0;
             }
+            ctx.setLineDash([]);
             
             drawnCount++;
         });
@@ -603,7 +783,11 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
     };
 
     return (
-        <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+        <div
+            onMouseMove={handleMouseMove}
+            onMouseLeave={() => setHoveredLevel(null)}
+            style={{ position: 'relative', width: '100%', height: '100%' }}
+        >
             <div ref={chartContainerRef} style={{ width: '100%', height: '100%' }} />
             <canvas 
                 ref={canvasRef}
@@ -617,6 +801,45 @@ export const Chart: React.FC<ChartProps> = ({ candles, depth, currentPrice, buck
                     zIndex: 10 
                 }}
             />
+            {hoveredLiquidity && (
+                <div
+                    style={{
+                        position: 'absolute',
+                        left: `${Math.min(hoveredLiquidity.x + 14, Math.max(12, (chartContainerRef.current?.clientWidth || 0) - 220))}px`,
+                        top: `${Math.max(12, Math.min(hoveredLiquidity.y + 14, (chartContainerRef.current?.clientHeight || 0) - 122))}px`,
+                        zIndex: 20,
+                        width: '190px',
+                        padding: '10px 12px',
+                        borderRadius: '6px',
+                        border: `1px solid ${themeMode === 'dark' ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.14)'}`,
+                        background: themeMode === 'dark' ? 'rgba(18, 18, 22, 0.96)' : 'rgba(255, 255, 255, 0.96)',
+                        color: THEMES[themeMode].text,
+                        boxShadow: themeMode === 'dark' ? '0 10px 30px rgba(0,0,0,0.45)' : '0 10px 24px rgba(0,0,0,0.18)',
+                        fontFamily: 'sans-serif',
+                        fontSize: '12px',
+                        lineHeight: 1.45,
+                        pointerEvents: 'none'
+                    }}
+                >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontWeight: 700 }}>
+                        <span>
+                            {hoveredLiquidity.consumed
+                                ? 'Collected liquidity'
+                                : hoveredLiquidity.type === 'bid' ? 'Buy limit orders' : 'Sell limit orders'}
+                        </span>
+                        <span style={{ color: hoveredLiquidity.type === 'bid' ? '#26a69a' : '#ef5350' }}>
+                            {Math.round(hoveredLiquidity.strength * 100)}%
+                        </span>
+                    </div>
+                    <div style={{ marginBottom: '6px', color: hoveredLiquidity.type === 'bid' ? '#26a69a' : '#ef5350', fontWeight: 700 }}>
+                        {hoveredLiquidity.type === 'bid' ? 'Buy side / bids' : 'Sell side / asks'}
+                        {hoveredLiquidity.consumed ? ' - crossed by candle' : ''}
+                    </div>
+                    <div>Price: <strong>{hoveredLiquidity.price.toFixed(2)}</strong></div>
+                    <div>Volume: <strong>{hoveredLiquidity.volume.toFixed(2)} BTC</strong></div>
+                    <div>Liquidity: <strong>{formatLiquidity(hoveredLiquidity.notionalUsd)}</strong></div>
+                </div>
+            )}
         </div>
     );
 };

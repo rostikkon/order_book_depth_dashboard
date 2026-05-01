@@ -2,9 +2,11 @@ import WebSocket from 'ws';
 import axios from 'axios';
 import { EventEmitter } from 'events';
 import { OrderBookManager } from './orderbook';
-import { Candle } from './types';
+import { Candle, CandleInterval } from './types';
 
-const BINANCE_WS_URL = 'wss://stream.binance.com:9443/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade/btcusdt@kline_5m';
+const CANDLE_INTERVALS: CandleInterval[] = ['5m', '1h', '4h', '1d'];
+const CANDLE_STREAMS = CANDLE_INTERVALS.map(interval => `btcusdt@kline_${interval}`).join('/');
+const BINANCE_WS_URL = `wss://stream.binance.com:9443/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade/${CANDLE_STREAMS}`;
 const BINANCE_API_URL = 'https://api.binance.com/api/v3';
 
 export class BinanceService extends EventEmitter {
@@ -53,7 +55,10 @@ export class BinanceService extends EventEmitter {
                         low: parseFloat(k.l),
                         close: parseFloat(k.c)
                     };
-                    this.emit('candle', candle);
+                    this.emit('candle', {
+                        interval: k.i as CandleInterval,
+                        candle
+                    });
                 }
             } catch (err) {
                 console.error('Error parsing WS message:', err);
@@ -94,11 +99,9 @@ export class BinanceService extends EventEmitter {
         }
     }
 
-    public async getHistoricalCandles(): Promise<Candle[]> {
+    public async getHistoricalCandles(interval: CandleInterval = '5m'): Promise<Candle[]> {
         try {
-            // Get last 24h (approx 288 5m candles)
-            // limit=300 is enough for 24h (24 * 12 = 288)
-            const response = await axios.get(`${BINANCE_API_URL}/klines?symbol=BTCUSDT&interval=5m&limit=300`);
+            const response = await axios.get(`${BINANCE_API_URL}/klines?symbol=BTCUSDT&interval=${interval}&limit=300`);
             return response.data.map((k: any[]) => ({
                 time: Math.floor(k[0] / 1000),
                 open: parseFloat(k[1]),

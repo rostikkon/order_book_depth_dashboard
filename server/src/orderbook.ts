@@ -136,7 +136,6 @@ export class OrderBookManager {
             minFilter = midPrice - rangeUsd;
             maxFilter = midPrice + rangeUsd;
             
-            console.log(`[DEBUG SERVER] Memory: Bids=${this.bids.size}, Asks=${this.asks.size}. Range: ${minFilter.toFixed(0)}-${maxFilter.toFixed(0)} (Mid: ${midPrice.toFixed(0)})`);
         }
 
         // Bucket logic
@@ -163,26 +162,9 @@ export class OrderBookManager {
             bucketedAsks.set(bucketPrice, current);
         }
 
-        // Debug: Check if 67000 exists in aggregated buckets
-        const debugPrice = 67000;
-        const bidAt67000 = bucketedBids.get(debugPrice);
-        if (bidAt67000) {
-            console.log(`[DEBUG SERVER] Found BID at ${debugPrice}: Vol=${bidAt67000.volume.toFixed(2)}, Notional=${(bidAt67000.notionalUsd / 1000000).toFixed(2)}M`);
-        } else {
-            // Check nearby buckets if not exactly 67000
-            for (const [p, data] of bucketedBids.entries()) {
-                if (Math.abs(p - debugPrice) < bucketSize) {
-                    console.log(`[DEBUG SERVER] Found NEARBY BID at ${p}: Vol=${data.volume.toFixed(2)}, Notional=${(data.notionalUsd / 1000000).toFixed(2)}M`);
-                }
-            }
-        }
-
         // All buckets within range (By notionalUsd as it's more relevant for liquidity)
         const allBids = Array.from(bucketedBids.entries());
         const allAsks = Array.from(bucketedAsks.entries());
-            
-        // Debug: Log total buckets in range
-        console.log(`[DEBUG SERVER] Buckets in range: Bids=${bucketedBids.size}, Asks=${bucketedAsks.size}`);
 
         // Calculate max volume for strength normalization
         let maxVol = 0;

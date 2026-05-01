@@ -92,6 +92,21 @@ Running the Project
 Run both server and client from the root:
 
 npm run dev
+
+Running with Docker
+
+Build the image:
+
+docker build -t order-book-depth-dashboard .
+
+Start the app:
+
+docker run --rm -p 5173:5173 -p 3001:3001 order-book-depth-dashboard
+
+Then open:
+
+http://localhost:5173
+
 Run separately
 Server (Port 3001)
 cd server

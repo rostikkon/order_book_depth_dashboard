@@ -27,19 +27,21 @@ export interface SelectedLevel {
 
 export interface Segment {
     price: number;
-    startTime: number; // Unix timestamp (seconds)
-    lastUpdate: number; // Unix timestamp (seconds)
+    volume: number;
+    startTime: number;
+    lastUpdate: number;
+    endTime?: number;
     type: 'bid' | 'ask';
     strength: number;
     notionalUsd: number;
-    
-    // Identity & Visibility
-    bucketIndex: number; 
-    isVisible: boolean; // Hysteresis state
+    bucketIndex: number;
+    isVisible: boolean;
+    consumed?: boolean;
 }
 
 export type ThemeMode = 'dark' | 'light';
 export type Language = 'EN' | 'CS';
+export type CandleInterval = '5m' | '1h' | '4h' | '1d';
 
 export interface ThemeColors {
     background: string;
@@ -75,6 +77,7 @@ export const TRANSLATIONS = {
         bucketSize: 'Bucket Size',
         range: 'Range ($)',
         minNotional: 'Min Notional',
+        timeframe: 'Timeframe',
         price: 'Price',
         volume: 'Volume',
         notional: 'Notional',
@@ -85,23 +88,26 @@ export const TRANSLATIONS = {
         uninstantiated: 'Uninstantiated',
         tooltipBucketSize: 'Groups nearby price levels into larger buckets to reduce noise.',
         tooltipRange: 'Limits the order book analysis to a price range around the current BTC price.',
-        tooltipMinNotional: 'Shows only liquidity levels whose total USD value is above the selected threshold.'
+        tooltipMinNotional: 'Shows only liquidity levels whose total USD value is above the selected threshold.',
+        tooltipTimeframe: 'Changes the candle period shown on the chart. Larger timeframes show a wider market context.'
     },
     CS: {
         title: 'BTCUSDT Depth Dashboard',
         bucketSize: 'Velikost kroku',
         range: 'Rozsah ($)',
-        minNotional: 'Minimální hodnota',
+        minNotional: 'Minimalni hodnota',
+        timeframe: 'Casovy ramec',
         price: 'Cena',
         volume: 'Objem',
         notional: 'Hodnota',
-        connecting: 'Připojování',
-        open: 'Otevřeno',
-        closing: 'Zavírání',
-        closed: 'Zavřeno',
-        uninstantiated: 'Neinicializováno',
-        tooltipBucketSize: 'Seskupuje blízké cenové úrovně do větších celků, aby se snížil šum.',
-        tooltipRange: 'Omezuje analýzu knihy objednávek na cenové pásmo kolem aktuální ceny BTC.',
-        tooltipMinNotional: 'Zobrazuje pouze úrovně likvidity, jejichž celková hodnota v USD je vyšší než zvolený limit.'
+        connecting: 'Pripojovani',
+        open: 'Otevreno',
+        closing: 'Zavirani',
+        closed: 'Zavreno',
+        uninstantiated: 'Neinicializovano',
+        tooltipBucketSize: 'Seskupuje blizke cenove urovne do vetsich celku, aby se snizil sum.',
+        tooltipRange: 'Omezuje analyzu knihy objednavek na cenove pasmo kolem aktualni ceny BTC.',
+        tooltipMinNotional: 'Zobrazuje pouze urovne likvidity, jejichz celkova hodnota v USD je vyssi nez zvoleny limit.',
+        tooltipTimeframe: 'Meni periodu svicek v grafu. Vetsi casove ramce ukazuji sirsi kontext trhu.'
     }
 };
