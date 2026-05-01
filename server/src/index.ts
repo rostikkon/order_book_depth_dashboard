@@ -3,6 +3,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import cors from 'cors';
 import http from 'http';
 import { BinanceService } from './binance';
+import { CandleInterval } from './types';
 
 const app = express();
 app.use(cors());
@@ -21,6 +22,7 @@ interface ClientState {
     ws: WebSocket;
     bucketSize: number;
     rangeUsd: number;
+    candleInterval: CandleInterval;
 }
 
 const clients = new Set<ClientState>();
@@ -32,12 +34,13 @@ wss.on('connection', async (ws) => {
     const clientState: ClientState = {
         ws,
         bucketSize: 50, // default
-        rangeUsd: 5000
+        rangeUsd: 5000,
+        candleInterval: '5m'
     };
     clients.add(clientState);
 
     // Send initial history
-    const history = await binance.getHistoricalCandles();
+    const history = await binance.getHistoricalCandles(clientState.candleInterval);
     ws.send(JSON.stringify({ type: 'history', data: history }));
 
     ws.on('message', (message) => {
@@ -46,6 +49,15 @@ wss.on('connection', async (ws) => {
             if (msg.type === 'config') {
                 if (msg.bucketSize) clientState.bucketSize = msg.bucketSize;
                 if (msg.rangeUsd) clientState.rangeUsd = msg.rangeUsd;
+                if (msg.candleInterval && msg.candleInterval !== clientState.candleInterval) {
+                    clientState.candleInterval = msg.candleInterval;
+                    binance.getHistoricalCandles(clientState.candleInterval)
+                        .then(history => {
+                            if (ws.readyState === WebSocket.OPEN) {
+                                ws.send(JSON.stringify({ type: 'history', data: history }));
+                            }
+                        });
+                }
                 // Force immediate update
                 sendDepthUpdate(clientState);
             }
@@ -71,11 +83,10 @@ binance.on('price', (data) => {
 });
 
 // Broadcast candle updates
-binance.on('candle', (data) => {
-    const msg = JSON.stringify({ type: 'candle', data });
+binance.on('candle', ({ interval, candle }) => {
     for (const client of clients) {
-        if (client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(msg);
+        if (client.ws.readyState === WebSocket.OPEN && client.candleInterval === interval) {
+            client.ws.send(JSON.stringify({ type: 'candle', data: candle }));
         }
     }
 });

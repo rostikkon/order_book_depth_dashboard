@@ -29,3 +29,5 @@ export interface Candle {
     low: number;
     close: number;
 }
+
+export type CandleInterval = '5m' | '1h' | '4h' | '1d';
